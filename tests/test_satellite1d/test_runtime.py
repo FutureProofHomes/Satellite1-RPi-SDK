@@ -5,6 +5,7 @@ from satellite1d.config import (
     ButtonEvdevConfig,
     ButtonsConfig,
     DaemonConfig,
+    EsphomeConfig,
     GpioConfig,
     JackLedWorkflowConfig,
     LedRingConfig,
@@ -173,3 +174,24 @@ def test_runtime_stops_audio_when_xmos_is_unavailable_and_restarts_it_after_reco
         await runtime.close()
 
     asyncio.run(run())
+
+
+def test_runtime_creates_an_enabled_esphome_adapter(tmp_path):
+    runtime = DaemonRuntime(
+        DaemonConfig(
+            line_out=LineOutDacConfig(),
+            speaker=SpeakerDacConfig(),
+            gpio=GpioConfig(),
+            buttons=ButtonsConfig(),
+            buttons_evdev=ButtonEvdevConfig(),
+            volume_buttons_workflow=VolumeButtonsWorkflowConfig(),
+            jack_led_workflow=JackLedWorkflowConfig(),
+            mute_led_workflow=MuteLedWorkflowConfig(),
+            led_ring=LedRingConfig(enabled=False),
+            esphome=EsphomeConfig(enabled=True),
+        ),
+        lock_path=tmp_path / "hardware.lock",
+    )
+
+    assert runtime.esphome is not None
+    assert runtime.lva is None

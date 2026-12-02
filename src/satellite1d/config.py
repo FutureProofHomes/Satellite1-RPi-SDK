@@ -234,10 +234,12 @@ class LvaConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    url: str = "ws://127.0.0.1:6055"
+    url: str = "ws://127.0.0.1:6055/v2"
     reconnect_delay: float = Field(3.0, gt=0.0)
-    timer_max_ring_seconds: float = Field(900.0, gt=0.0)
-    register_led_ring: bool = True
+    # Settings of the version 1 integration: accepted so that existing
+    # configurations still load, but without effect.
+    timer_max_ring_seconds: float | None = None
+    register_led_ring: bool | None = None
 
     @field_validator("url")
     @classmethod
@@ -286,6 +288,24 @@ class MqttConfig(BaseModel):
         return value
 
 
+class EsphomeConfig(BaseModel):
+    """Optional ESPHome native API device for Home Assistant."""
+
+    CONF_GROUPS: ClassVar[tuple[str, ...]] = ("esphome",)
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    # LVA uses 6053 and the Linux Peripherals Controller 6054.
+    port: int = Field(6056, ge=0, le=65535)
+    name: str | None = None
+    mac_address: str | None = None
+    zeroconf: bool = True
+    encryption: bool = False
+    encryption_key_file: Path = Path("/var/lib/satellite1/esphome-encryption.key")
+    publish_interval: float = Field(60.0, gt=0.0)
+
+
 class LoggingConfig(BaseModel):
     """Daemon log threshold for the systemd journal."""
 
@@ -322,16 +342,14 @@ class DaemonConfig:
     volume_workflow: VolumeWorkflowConfig = field(
         default_factory=lambda: VolumeWorkflowConfig(timeout=1.5)
     )
-    lva: LvaConfig = field(
-        default_factory=lambda: LvaConfig(
-            reconnect_delay=3.0,
-            timer_max_ring_seconds=900.0,
-        )
-    )
+    lva: LvaConfig = field(default_factory=lambda: LvaConfig(reconnect_delay=3.0))
     mqtt: MqttConfig = field(
         default_factory=lambda: MqttConfig(
             port=1883, publish_interval=60.0, reconnect_delay=3.0
         )
+    )
+    esphome: EsphomeConfig = field(
+        default_factory=lambda: EsphomeConfig(port=6056, publish_interval=60.0)
     )
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
@@ -356,5 +374,6 @@ def load_daemon_config(config_path: Path | None = None) -> DaemonConfig:
         led_ring=load_from_toml(LedRingConfig, config_path=config_path),
         lva=load_from_toml(LvaConfig, config_path=config_path),
         mqtt=load_from_toml(MqttConfig, config_path=config_path),
+        esphome=load_from_toml(EsphomeConfig, config_path=config_path),
         logging=load_from_toml(LoggingConfig, config_path=config_path),
     )

@@ -304,3 +304,27 @@ def test_dac_configuration_rejects_removed_enabled_setting(
 
     with pytest.raises(ValueError):
         load_daemon_config(config_path)
+
+
+def test_daemon_esphome_settings_and_former_lva_settings_load(tmp_path: Path):
+    path = tmp_path / "satellite1.conf"
+    path.write_text(
+        """
+        [lva]
+        enabled = true
+        register_led_ring = false
+        timer_max_ring_seconds = 600.0
+
+        [esphome]
+        enabled = true
+        port = 6060
+        """
+    )
+
+    config = load_daemon_config(path)
+
+    assert config.lva.url == "ws://127.0.0.1:6055/v2"
+    assert config.lva.register_led_ring is False
+    assert config.esphome.enabled
+    assert config.esphome.port == 6060
+    assert not config.esphome.encryption
