@@ -397,74 +397,10 @@ def test_timer_led_workflow_renders_and_clears_ringing_timers():
             "until_stopped",
         )
 
-        events.publish(VoicePipelineStateChanged("idle"))
+        events.publish(LvaTimerChanged("tea", "Tea", 60, 0))
         await asyncio.sleep(0)
         assert led_ring.stopped == [2]
         await workflow.close()
-
-    asyncio.run(run())
-
-
-def test_timer_led_workflow_expires_and_replaces_countdowns():
-    class LedRing:
-        def __init__(self) -> None:
-            self.animations = []
-            self.stopped = []
-            self.system_color = LedColor((0, 90, 255))
-
-        async def show_animation(self, animation, *, priority: int, play_for: str):
-            self.animations.append((animation, priority, play_for))
-            return len(self.animations)
-
-        async def stop_animation(self, presentation_id: int) -> bool:
-            self.stopped.append(presentation_id)
-            return True
-
-    async def run() -> None:
-        events = EventHub()
-        led_ring = LedRing()
-        workflow = TimerLedWorkflow(events, led_ring)
-        await workflow.start()
-
-        await workflow._handle_event(LvaTimerChanged("tea", "Tea", 60, 1))
-        first_expiry = workflow._expiry_task
-        await workflow._handle_event(LvaTimerChanged("tea", "Tea", 60, 0))
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert first_expiry is not None
-        assert first_expiry.cancelling()
-        assert led_ring.stopped == [2]
-        assert workflow._timer is None
-        await workflow.close()
-
-    asyncio.run(run())
-
-
-def test_timer_led_workflow_expires_ringing_timer():
-    class LedRing:
-        def __init__(self) -> None:
-            self.animations = []
-            self.stopped = []
-            self.system_color = LedColor((0, 90, 255))
-
-        async def show_animation(self, animation, *, priority: int, play_for: str):
-            self.animations.append((animation, priority, play_for))
-            return len(self.animations)
-
-        async def stop_animation(self, presentation_id: int) -> bool:
-            self.stopped.append(presentation_id)
-            return True
-
-    async def run() -> None:
-        led_ring = LedRing()
-        workflow = TimerLedWorkflow(object(), led_ring, max_ring_seconds=0.0)
-
-        await workflow._handle_event(LvaTimerChanged("tea", "Tea", 60, 0, True))
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-        assert led_ring.stopped == [1]
-        assert workflow._timer is None
 
     asyncio.run(run())
 

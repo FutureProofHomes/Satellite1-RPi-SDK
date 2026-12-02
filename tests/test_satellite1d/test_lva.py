@@ -1,7 +1,6 @@
 import asyncio
 import json
 
-import pytest
 from websockets.asyncio.server import ServerConnection, serve
 
 from satellite1d.adapters.lva import LvaAdapter
@@ -16,22 +15,6 @@ from satellite1d.contracts.events import (
     VolumeChanged,
 )
 from satellite1d.events import EventHub
-
-
-class LedRing:
-    def __init__(self) -> None:
-        self.system_colors = []
-        self.background_frames = []
-        self.cleared = 0
-
-    async def set_system_color(self, color) -> None:
-        self.system_colors.append(color)
-
-    async def set_background_frame(self, frame) -> None:
-        self.background_frames.append(frame)
-
-    async def clear(self) -> None:
-        self.cleared += 1
 
 
 class Jack:
@@ -72,585 +55,220 @@ class Audio:
         self.mute_sources.append(source)
 
 
-def test_lva_adapter_forwards_hardware_events_and_publishes_lva_events():
+class Microphone:
+    def __init__(self, muted: bool = False) -> None:
+        self.muted = muted
+
+    async def get_microphone_mute(self) -> bool:
+        return self.muted
+
+
+def make_adapter(events=None, speaker=None, **kwargs) -> LvaAdapter:
+    return LvaAdapter(
+        events or EventHub(),
+        Microphone(),
+        Jack(plugged_in=False),
+        Audio(),
+        speaker or Audio(),
+        **kwargs,
+    )
+
+
+def handle(adapter: LvaAdapter, event: str, **data) -> None:
+    asyncio.run(adapter._handle_event(event, data))
+
+
+def drain(queue: asyncio.Queue) -> list:
+    items = []
+    while not queue.empty():
+        items.append(queue.get_nowait())
+    return items
+
+
+def timer(**changes) -> dict:
+    return {
+        "id": "tea",
+        "name": "Tea",
+        "status": "active",
+        "total_seconds": 300,
+        "seconds_left": 120,
+        **changes,
+    }
+
+
+def test_lva_adapter_reports_hardware_mute_and_sends_commands_on_version_2():
     async def run() -> None:
-        connected = asyncio.Event()
-        received_commands: asyncio.Queue[dict] = asyncio.Queue()
-        connection: ServerConnection | None = None
+        connected: asyncio.Queue[ServerConnection] = asyncio.Queue()
+        received: asyncio.Queue[dict] = asyncio.Queue()
+        paths = []
 
         async def handler(websocket: ServerConnection) -> None:
-            nonlocal connection
-            connection = websocket
-            connected.set()
+            paths.append(websocket.request.path)
+            connected.put_nowait(websocket)
             async for message in websocket:
-                received_commands.put_nowait(json.loads(message))
+                received.put_nowait(json.loads(message))
+
+        async def next_message() -> dict:
+            return await asyncio.wait_for(received.get(), timeout=1)
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             events = EventHub()
-            line_out = Audio()
-            speaker = Audio()
-            led_ring = LedRing()
-            adapter = LvaAdapter(
-                events,
-                Jack(plugged_in=False),
-                line_out,
-                speaker,
-                led_ring,
-                url=f"ws://127.0.0.1:{port}",
-                reconnect_delay=0.01,
+            adapter = make_adapter(
+                events, url=f"ws://127.0.0.1:{port}", reconnect_delay=0.01
             )
             await adapter.start()
-            await asyncio.wait_for(connected.wait(), timeout=1)
-            assert await asyncio.wait_for(received_commands.get(), timeout=1) == {
-                "command": "register_light",
-                "data": {
-                    "name": "LED Ring",
-                    "object_id": "led_ring",
-                    "effects": [],
-                    "supports_rgb": True,
-                    "supports_brightness": True,
-                },
+            connection = await asyncio.wait_for(connected.get(), timeout=1)
+            assert await next_message() == {
+                "event": "hardware_mute_type",
+                "data": {"type": "read_only"},
             }
+            assert await next_message() == {
+                "event": "hardware_mute_status",
+                "data": {"status": "unmuted"},
+            }
+            assert paths == ["/v2"]
 
-            events.publish(ButtonPressed("volume_up"))
-            events.publish(ButtonPressed("volume_down"))
             events.publish(MicMuteChanged(True))
-            assert await asyncio.wait_for(received_commands.get(), timeout=1) == {
-                "command": "mute_mic"
-            }
-
-            assert connection is not None
-            lva_events = events.subscribe()
-            await connection.send(json.dumps({"event": "thinking"}))
-            assert await asyncio.wait_for(lva_events.get(), timeout=1) == (
-                VoicePipelineStateChanged("thinking")
-            )
-
+            assert [await next_message(), await next_message()] == [
+                {"event": "hardware_mute_status", "data": {"status": "muted"}},
+                {"command": "muted_on"},
+            ]
             events.publish(VolumeChanged("speaker", 0.7))
-            assert await asyncio.wait_for(received_commands.get(), timeout=1) == {
-                "command": "set_volume",
-                "data": {"volume": 0.7},
+            assert await next_message() == {
+                "command": "volume_set",
+                "data": {"volume": 70},
             }
-            assert await asyncio.wait_for(lva_events.get(), timeout=1) == VolumeChanged(
-                "speaker", 0.7
-            )
-
+            events.publish(ButtonPressed("volume_up"))
             events.publish(ButtonPressed("action"))
-            assert await asyncio.wait_for(received_commands.get(), timeout=1) == {
-                "command": "stop_pipeline"
-            }
-            assert await asyncio.wait_for(lva_events.get(), timeout=1) == ButtonPressed(
-                "action"
-            )
+            assert await next_message() == {"command": "listening_start"}
 
-            await connection.send(json.dumps({"event": "idle"}))
-            assert await asyncio.wait_for(lva_events.get(), timeout=1) == (
-                VoicePipelineStateChanged("idle")
-            )
-
-            await connection.send(
-                json.dumps({"event": "volume_changed", "data": {"volume": 0.8}})
-            )
-            await connection.send(
-                json.dumps({"event": "volume_muted", "data": {"muted": True}})
-            )
-            for _ in range(10):
-                if speaker.volumes == [0.8] and speaker.mutes == [True]:
-                    break
-                await asyncio.sleep(0)
-            assert speaker.volumes == [0.8]
-            assert speaker.mutes == [True]
-            assert not line_out.volumes
-
-            events.publish(OutputMuteChanged("speaker", True, 0.8))
-            assert await asyncio.wait_for(received_commands.get(), timeout=1) == {
-                "command": "set_volume",
-                "data": {"volume": 0.0},
-            }
-            await connection.send(
-                json.dumps({"event": "volume_changed", "data": {"volume": 0.0}})
-            )
-            await asyncio.sleep(0)
-            assert speaker.volumes == [0.8]
-
+            # A new connection reports the hardware mute again.
+            await connection.close()
+            await asyncio.wait_for(connected.get(), timeout=1)
+            assert (await next_message())["event"] == "hardware_mute_type"
             await adapter.close()
-            events.unsubscribe(lva_events)
             assert not events.has_subscribers
 
     asyncio.run(run())
 
 
-def test_lva_adapter_works_without_an_led_ring():
-    async def run() -> None:
-        connected = asyncio.Event()
-        received_commands: asyncio.Queue[dict] = asyncio.Queue()
-        connection: ServerConnection | None = None
-
-        async def handler(websocket: ServerConnection) -> None:
-            nonlocal connection
-            connection = websocket
-            connected.set()
-            async for message in websocket:
-                received_commands.put_nowait(json.loads(message))
-
-        async with serve(handler, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            speaker = Audio()
-            adapter = LvaAdapter(
-                EventHub(),
-                Jack(plugged_in=False),
-                Audio(),
-                speaker,
-                None,
-                url=f"ws://127.0.0.1:{port}",
-                reconnect_delay=0.01,
-            )
-            await adapter.start()
-            await asyncio.wait_for(connected.wait(), timeout=1)
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(received_commands.get(), timeout=0.05)
-
-            assert connection is not None
-            await connection.send(
-                json.dumps({"event": "volume_changed", "data": {"volume": 0.8}})
-            )
-            await connection.send(
-                json.dumps({"event": "volume_muted", "data": {"muted": True}})
-            )
-            for _ in range(10):
-                if speaker.volumes == [0.8] and speaker.mutes == [True]:
-                    break
-                await asyncio.sleep(0)
-            assert speaker.volumes == [0.8]
-            assert speaker.mutes == [True]
-            await adapter.close()
-
-    asyncio.run(run())
+def test_lva_adapter_chooses_the_action_command_from_the_status():
+    adapter = make_adapter()
+    assert adapter._action_command() == {"command": "listening_start"}
+    for state in ("wake_word", "listening", "thinking", "tts", "announce"):
+        handle(adapter, "state", state=state)
+        assert adapter._action_command() == {"command": "listening_stop"}
+    handle(adapter, "state", state="pipeline_error")
+    assert adapter._action_command() == {"command": "listening_start"}
+    handle(adapter, "timer_status", status="ringing", auto_stopped=False)
+    assert adapter._action_command() == {"command": "timer_stop"}
 
 
-def test_lva_adapter_can_skip_led_ring_registration():
-    async def run() -> None:
-        connected = asyncio.Event()
-        received_commands: asyncio.Queue[dict] = asyncio.Queue()
-
-        async def handler(websocket: ServerConnection) -> None:
-            connected.set()
-            async for message in websocket:
-                received_commands.put_nowait(json.loads(message))
-
-        async with serve(handler, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            adapter = LvaAdapter(
-                EventHub(),
-                Jack(plugged_in=False),
-                Audio(),
-                Audio(),
-                LedRing(),
-                url=f"ws://127.0.0.1:{port}",
-                reconnect_delay=0.01,
-                register_led_ring=False,
-            )
-            await adapter.start()
-            await asyncio.wait_for(connected.wait(), timeout=1)
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(received_commands.get(), timeout=0.05)
-            await adapter.close()
-
-    asyncio.run(run())
-
-
-def test_lva_adapter_translates_lva_facts_without_command_feedback():
+def test_lva_adapter_publishes_pipeline_mute_and_connection_facts():
     events = EventHub()
-    subscriber = events.subscribe()
-    adapter = LvaAdapter(
-        events,
-        Jack(plugged_in=False),
-        Audio(),
-        Audio(),
-        LedRing(),
-    )
+    facts = events.subscribe()
+    adapter = make_adapter(events)
 
-    adapter._publish_daemon_events(
-        "snapshot",
-        {"event": "snapshot", "data": {"muted": True, "ha_connected": True}},
-    )
-    adapter._publish_daemon_events("thinking", {"event": "thinking"})
-    adapter._publish_daemon_events("tts_finished", {"event": "tts_finished"})
-    adapter._publish_daemon_events("idle", {"event": "idle"})
+    handle(adapter, "lva_status", status="connected")
+    handle(adapter, "mute_status", status="muted")
+    for state in ("wake_word", "listening", "speech_detected", "announce", "idle"):
+        handle(adapter, "state", state=state)
+    handle(adapter, "state", state="pipeline_error")
 
-    assert subscriber.get_nowait() == LvaMicSoftwareMuteChanged(True)
-    assert subscriber.get_nowait() == LvaConnectionChanged(True)
-    assert subscriber.get_nowait() == VoicePipelineStateChanged("thinking")
-    assert subscriber.get_nowait() == VoicePipelineStateChanged("idle")
-    assert subscriber.empty()
-    assert adapter._command_for_daemon_event(LvaMicSoftwareMuteChanged(True)) is None
-    events.unsubscribe(subscriber)
+    assert drain(facts) == [
+        LvaConnectionChanged(True),
+        LvaMicSoftwareMuteChanged(True),
+        VoicePipelineStateChanged("wake_word_detected"),
+        VoicePipelineStateChanged("listening"),
+        VoicePipelineStateChanged("tts_speaking"),
+        VoicePipelineStateChanged("idle"),
+        VoicePipelineStateChanged("error"),
+    ]
 
 
-def test_lva_adapter_starts_listening_after_pipeline_error():
-    adapter = LvaAdapter(
-        EventHub(),
-        Jack(plugged_in=False),
-        Audio(),
-        Audio(),
-        LedRing(),
-    )
-
-    adapter._update_action_state("thinking")
-    adapter._update_action_state("pipeline_error")
-
-    assert adapter._command_for_daemon_event(ButtonPressed("action")) == {
-        "command": "start_listening"
-    }
-
-
-def test_lva_adapter_publishes_timer_and_connection_facts():
+def test_lva_adapter_publishes_the_shown_timer_and_clears_it():
     events = EventHub()
-    subscriber = events.subscribe()
-    adapter = LvaAdapter(
-        events,
-        Jack(plugged_in=False),
-        Audio(),
-        Audio(),
-        LedRing(),
+    facts = events.subscribe()
+    adapter = make_adapter(events)
+
+    handle(adapter, "timer_full_data_set", timers=[timer(), timer(id="egg")])
+    ringing = timer(status="ringing", seconds_left=0)
+    handle(adapter, "timer_full_data_set", timers=[ringing])
+    handle(adapter, "timer_full_data_set", timers=[])
+    handle(adapter, "timer_full_data_set", timers=[timer()])
+    adapter._reset_disconnected_state()
+
+    assert drain(facts) == [
+        LvaTimerChanged("tea", "Tea", 300, 120),
+        LvaTimerChanged("tea", "Tea", 300, 0, True),
+        LvaTimerChanged("tea", "Tea", 300, 0),
+        LvaTimerChanged("tea", "Tea", 300, 120),
+        LvaTimerChanged("tea", "Tea", 300, 0),
+        LvaConnectionChanged(False),
+    ]
+
+
+def test_lva_adapter_applies_only_changes_of_the_lva_volume():
+    speaker = Audio()
+    adapter = make_adapter(speaker=speaker)
+
+    handle(adapter, "volume_status", volume=30)
+    handle(adapter, "volume_status", volume=30)
+    assert not speaker.volumes
+
+    handle(adapter, "volume_status", volume=80)
+    assert speaker.volumes == [0.8]
+    assert speaker.volume_sources == ["lva"]
+
+    handle(adapter, "volume_status", volume=0)
+    assert speaker.muted
+    handle(adapter, "volume_status", volume=2)
+    assert speaker.muted
+    handle(adapter, "volume_status", volume=50)
+    assert not speaker.muted
+    assert speaker.volumes == [0.8, 0.5]
+
+
+def test_lva_adapter_ignores_the_echo_of_its_own_volume():
+    speaker = Audio()
+    adapter = make_adapter(speaker=speaker)
+    handle(adapter, "volume_status", volume=30)
+
+    adapter._expect_volume_ack({"command": "volume_set", "data": {"volume": 70}})
+    handle(adapter, "volume_status", volume=70)
+    adapter._expect_volume_ack({"command": "volume_silent"})
+    handle(adapter, "volume_status", volume=0)
+
+    assert not speaker.volumes
+    assert not speaker.muted
+
+
+def test_lva_adapter_translates_local_output_mute():
+    adapter = make_adapter()
+
+    assert adapter._messages_for_daemon_event(
+        OutputMuteChanged("speaker", True, 0.8)
+    ) == [{"command": "volume_silent"}]
+    assert adapter._messages_for_daemon_event(
+        OutputMuteChanged("speaker", False, 0.8, "unix_socket")
+    ) == [{"command": "volume_set", "data": {"volume": 80}}]
+    assert not adapter._messages_for_daemon_event(
+        OutputMuteChanged("speaker", False, 0.8, "lva")
     )
-
-    adapter._publish_daemon_events(
-        "timer_ticking",
-        {
-            "event": "timer_ticking",
-            "data": {
-                "id": "tea",
-                "name": "Tea",
-                "total_seconds": 300,
-                "seconds_left": 120,
-            },
-        },
-    )
-    adapter._publish_daemon_events(
-        "timer_ringing",
-        {
-            "event": "timer_ringing",
-            "data": {
-                "id": "tea",
-                "name": "Tea",
-                "total_seconds": 300,
-                "seconds_left": 0,
-            },
-        },
-    )
-    adapter._publish_daemon_events("disconnected", {"event": "disconnected"})
-    adapter._publish_daemon_events(
-        "zeroconf", {"event": "zeroconf", "data": {"status": "connected"}}
-    )
-
-    assert subscriber.get_nowait() == LvaTimerChanged("tea", "Tea", 300, 120)
-    assert subscriber.get_nowait() == LvaTimerChanged("tea", "Tea", 300, 0, True)
-    assert subscriber.get_nowait() == LvaConnectionChanged(False)
-    assert subscriber.get_nowait() == LvaConnectionChanged(True)
-    assert subscriber.empty()
-    events.unsubscribe(subscriber)
-
-
-def test_lva_volume_threshold_and_unmute_restoration():
-    async def run() -> None:
-        speaker = Audio()
-        speaker.muted = True
-        adapter = LvaAdapter(
-            EventHub(),
-            Jack(plugged_in=False),
-            Audio(),
-            speaker,
-            LedRing(),
-        )
-
-        await adapter._apply_lva_volume(0.02)
-        assert not speaker.volumes
-        assert speaker.muted
-
-        await adapter._apply_lva_volume(0.03)
-        assert speaker.volumes == [0.03]
-        assert speaker.volume_sources == ["lva"]
-        assert speaker.mutes == [False]
-        assert speaker.mute_sources == ["lva"]
-
-        adapter._restore_lva_volume_outputs.add("speaker")
-        assert adapter._command_for_daemon_event(
-            OutputMuteChanged("speaker", False, 0.65, "lva")
-        ) == {"command": "set_volume", "data": {"volume": 0.65}}
-        assert (
-            adapter._command_for_daemon_event(
-                OutputMuteChanged("speaker", False, 0.0, "unix_socket")
-            )
-            is None
-        )
-
-    asyncio.run(run())
-
-
-def test_lva_adapter_applies_led_ring_light_commands():
-    async def run() -> None:
-        led_ring = LedRing()
-        adapter = LvaAdapter(
-            EventHub(),
-            Jack(plugged_in=False),
-            Audio(),
-            Audio(),
-            led_ring,
-        )
-
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {
-                    "object_id": "led_ring",
-                    "state": True,
-                    "red": 0.0,
-                    "green": 0.5,
-                    "blue": 1.0,
-                    "brightness": 0.5,
-                    "effect": "",
-                },
-            },
-        )
-        assert led_ring.system_colors[-1].raw_rgb == (0, 64, 128)
-        assert led_ring.background_frames[-1].pixels == ((0, 64, 128),) * 24
-
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {"object_id": "led_ring", "state": False},
-            },
-        )
-        assert led_ring.cleared == 1
-        assert len(led_ring.system_colors) == 1
-
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {
-                    "object_id": "other",
-                    "state": True,
-                    "red": 1.0,
-                    "green": 0.0,
-                    "blue": 0.0,
-                    "brightness": 1.0,
-                },
-            },
-        )
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {
-                    "object_id": "led_ring",
-                    "state": True,
-                    "red": 1.1,
-                    "green": 0.0,
-                    "blue": 0.0,
-                    "brightness": 1.0,
-                },
-            },
-        )
-        assert len(led_ring.system_colors) == 1
-
-    asyncio.run(run())
-
-
-def test_lva_adapter_ignores_led_ring_light_commands_when_unregistered():
-    async def run() -> None:
-        led_ring = LedRing()
-        adapter = LvaAdapter(
-            EventHub(),
-            Jack(plugged_in=False),
-            Audio(),
-            Audio(),
-            led_ring,
-            register_led_ring=False,
-        )
-
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {
-                    "object_id": "led_ring",
-                    "state": True,
-                    "red": 0.0,
-                    "green": 0.5,
-                    "blue": 1.0,
-                    "brightness": 0.5,
-                    "effect": "",
-                },
-            },
-        )
-
-        assert not led_ring.system_colors
-        assert not led_ring.background_frames
-        assert led_ring.cleared == 0
-
-    asyncio.run(run())
-
-
-def test_lva_adapter_does_not_change_a_configured_system_color():
-    async def run() -> None:
-        led_ring = LedRing()
-        adapter = LvaAdapter(
-            EventHub(),
-            Jack(plugged_in=False),
-            Audio(),
-            Audio(),
-            led_ring,
-            update_system_color=False,
-        )
-
-        await adapter._apply_led_event(
-            "light_command",
-            {
-                "event": "light_command",
-                "data": {
-                    "object_id": "led_ring",
-                    "state": True,
-                    "red": 0.0,
-                    "green": 0.5,
-                    "blue": 1.0,
-                    "brightness": 0.5,
-                    "effect": "",
-                },
-            },
-        )
-
-        assert not led_ring.system_colors
-        assert led_ring.background_frames[-1].pixels == ((0, 64, 128),) * 24
-
-    asyncio.run(run())
-
-
-def test_lva_adapter_reregisters_led_ring_after_reconnecting():
-    async def run() -> None:
-        connections: asyncio.Queue[ServerConnection] = asyncio.Queue()
-        commands: asyncio.Queue[dict] = asyncio.Queue()
-
-        async def handler(websocket: ServerConnection) -> None:
-            connections.put_nowait(websocket)
-            async for message in websocket:
-                commands.put_nowait(json.loads(message))
-
-        async with serve(handler, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            adapter = LvaAdapter(
-                EventHub(),
-                Jack(plugged_in=False),
-                Audio(),
-                Audio(),
-                LedRing(),
-                url=f"ws://127.0.0.1:{port}",
-                reconnect_delay=0.01,
-            )
-            await adapter.start()
-            first_connection = await asyncio.wait_for(connections.get(), timeout=1)
-            assert (await asyncio.wait_for(commands.get(), timeout=1))["command"] == (
-                "register_light"
-            )
-
-            await first_connection.close()
-            await asyncio.wait_for(connections.get(), timeout=1)
-            assert (await asyncio.wait_for(commands.get(), timeout=1))["command"] == (
-                "register_light"
-            )
-            await adapter.close()
-
-    asyncio.run(run())
 
 
 def test_lva_adapter_drops_actions_and_coalesces_state_while_disconnected():
-    adapter = LvaAdapter(
-        EventHub(),
-        Jack(plugged_in=False),
-        Audio(),
-        Audio(),
-        LedRing(),
-    )
+    adapter = make_adapter()
 
-    adapter._submit_command({"command": "start_listening"})
+    adapter._submit_command({"command": "listening_start"})
     assert adapter._actions.empty()
 
-    adapter._submit_command({"command": "set_volume", "data": {"volume": 0.2}})
-    adapter._submit_command({"command": "set_volume", "data": {"volume": 0.7}})
-    adapter._submit_command({"command": "mute_mic"})
-    adapter._submit_command({"command": "unmute_mic"})
+    adapter._submit_command({"command": "volume_set", "data": {"volume": 20}})
+    adapter._submit_command({"command": "volume_silent"})
+    adapter._submit_command({"command": "muted_on"})
+    adapter._submit_command({"command": "muted_off"})
 
-    assert adapter._take_pending_state_command() == {"command": "unmute_mic"}
-    assert adapter._take_pending_state_command() == {
-        "command": "set_volume",
-        "data": {"volume": 0.7},
-    }
+    assert adapter._take_pending_state_command() == {"command": "muted_off"}
+    assert adapter._take_pending_state_command() == {"command": "volume_silent"}
     assert adapter._take_pending_state_command() is None
-
-
-def test_lva_adapter_publishes_disconnected_when_local_websocket_closes():
-    async def run() -> None:
-        connected = asyncio.Event()
-        connection: ServerConnection | None = None
-
-        async def handler(websocket: ServerConnection) -> None:
-            nonlocal connection
-            connection = websocket
-            await websocket.send(
-                json.dumps(
-                    {
-                        "event": "snapshot",
-                        "data": {"muted": False, "ha_connected": True},
-                    }
-                )
-            )
-            connected.set()
-            async for _ in websocket:
-                pass
-
-        async with serve(handler, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            events = EventHub()
-            facts = events.subscribe()
-            adapter = LvaAdapter(
-                events,
-                Jack(plugged_in=False),
-                Audio(),
-                Audio(),
-                LedRing(),
-                url=f"ws://127.0.0.1:{port}",
-                reconnect_delay=1.0,
-            )
-            await adapter.start()
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == LvaConnectionChanged(False)
-            await asyncio.wait_for(connected.wait(), timeout=1)
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == LvaMicSoftwareMuteChanged(False)
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == LvaConnectionChanged(True)
-
-            assert connection is not None
-            await connection.send(json.dumps({"event": "thinking"}))
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == VoicePipelineStateChanged("thinking")
-            await connection.close()
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == VoicePipelineStateChanged("idle")
-            assert await asyncio.wait_for(
-                facts.get(), timeout=1
-            ) == LvaConnectionChanged(False)
-            assert adapter._action_command() == {"command": "start_listening"}
-            await adapter.close()
-            events.unsubscribe(facts)
-
-    asyncio.run(run())

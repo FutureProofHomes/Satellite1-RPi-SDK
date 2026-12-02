@@ -167,7 +167,7 @@ sat1 led set-system-color 255 96 0 --brightness 128
 
 Set `[led_ring].system_color` in `/etc/satellite1.conf` to make it
 authoritative on every daemon start. Otherwise, a value set with
-`sat1 led set-system-color`, LVA, or MQTT is saved to
+`sat1 led set-system-color`, ESPHome, or MQTT is saved to
 `/var/lib/satellite1/led-ring-color.json` and restored on later starts.
 
 ## Configuration
@@ -299,6 +299,67 @@ backend = "xmos"
 ```
 
 The native WS281x backend is not included in this release.
+
+### Linux Voice Assistant
+
+The daemon connects to version 2 of the
+[peripheral API](https://github.com/OHF-Voice/linux-voice-assistant/blob/main/docs/peripheral_api/v2.md)
+of Linux Voice Assistant (LVA), so it needs an LVA release that offers `/v2`
+(2.0.0 or newer).
+
+```toml
+[lva]
+enabled = true
+url = "ws://127.0.0.1:6055/v2"
+```
+
+A URL without a path or ending in `/v1` is changed to `/v2`.
+
+- The LED ring shows the voice pipeline, the connection to Home Assistant and
+  the first timer of LVA.
+- Volume and mute are synchronized with the active output. A volume of 0 in LVA
+  mutes the output.
+- The hardware mute switch mutes and unmutes LVA and is reported to it as a
+  read-only hardware mute.
+- The action button stops a ringing timer, otherwise stops a running voice
+  pipeline or announcement, otherwise starts listening. It does not stop music.
+
+Version 2 creates no Home Assistant entities. Use ESPHome or MQTT below for the
+LED ring light. The former `register_led_ring` and `timer_max_ring_seconds`
+settings have no effect and can be removed.
+
+### Home Assistant ESPHome
+
+The daemon can be its own ESPHome device in Home Assistant, next to the one of
+LVA. It needs no broker and has the same entities as MQTT (listed below).
+
+```toml
+[esphome]
+enabled = true
+```
+
+It listens on port 6056 and is announced over mDNS, so Home Assistant discovers
+it as `Satellite1 - <MAC>`.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `enabled` | `false` | Offer the ESPHome API. |
+| `host` | `"0.0.0.0"` | Address to listen on. |
+| `port` | `6056` | Port to listen on. LVA uses 6053. |
+| `name` | `satellite1-<MAC>` | Device name over ESPHome and mDNS. |
+| `mac_address` | default route interface | Identity of the device in Home Assistant. |
+| `zeroconf` | `true` | Announce over mDNS; otherwise add the device by hand. |
+| `encryption` | `false` | Require an encryption key. |
+| `encryption_key_file` | `/var/lib/satellite1/esphome-encryption.key` | Key file, created with a new key if missing. |
+| `publish_interval` | `60.0` | Seconds between sensor readings. |
+
+Without `encryption`, everyone in the network can read the sensors and control
+the LED ring. With it, read the key with
+`sudo cat /var/lib/satellite1/esphome-encryption.key` and enter it in Home
+Assistant. If the key, the MAC address or the port cannot be used, the daemon
+logs an error and runs without ESPHome.
+
+Do not enable ESPHome and MQTT together unless you want every entity twice.
 
 ### Home Assistant MQTT
 

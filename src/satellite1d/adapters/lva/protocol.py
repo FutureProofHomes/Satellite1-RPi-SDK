@@ -1,67 +1,44 @@
-"""Linux Voice Assistant peripheral wire values and command builders."""
+"""Linux Voice Assistant peripheral API version 2: wire values and message builders."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TypeAlias
-
-from satellite1d.contracts.leds import LedColor
+from urllib.parse import urlsplit, urlunsplit
 
 LvaMessage: TypeAlias = dict[str, object]
-LvaCommand: TypeAlias = dict[str, object]
-LED_RING_LIGHT_NAME = "LED Ring"
-LED_RING_LIGHT_OBJECT_ID = "led_ring"
+API_PATH = "/v2"
 
 
-@dataclass(frozen=True)
-class LvaLightCommand:
-    state: bool
-    color: LedColor | None = None
-
-
-def command(name: str) -> LvaCommand:
+def command(name: str) -> LvaMessage:
     return {"command": name}
 
 
-def set_volume_command(volume: float) -> LvaCommand:
-    return {"command": "set_volume", "data": {"volume": volume}}
+def volume_set_command(volume: float) -> LvaMessage:
+    """Set the LVA volume from a DAC volume of 0 to 1."""
+    return {"command": "volume_set", "data": {"volume": volume_percent(volume)}}
 
 
-def register_led_ring_light_command() -> LvaCommand:
-    return {
-        "command": "register_light",
-        "data": {
-            "name": LED_RING_LIGHT_NAME,
-            "object_id": LED_RING_LIGHT_OBJECT_ID,
-            "effects": [],
-            "supports_rgb": True,
-            "supports_brightness": True,
-        },
-    }
+def volume_percent(volume: float) -> int:
+    return round(max(0.0, min(1.0, volume)) * 100)
 
 
-def parse_led_ring_light_command(data: object) -> LvaLightCommand | None:
-    if not isinstance(data, dict) or data.get("object_id") != LED_RING_LIGHT_OBJECT_ID:
-        return None
-    state = data.get("state")
-    if not isinstance(state, bool):
-        return None
-    if not state:
-        return LvaLightCommand(False)
-    red = _normalized_channel(data.get("red"))
-    green = _normalized_channel(data.get("green"))
-    blue = _normalized_channel(data.get("blue"))
-    brightness = _normalized_channel(data.get("brightness"))
-    if red is None or green is None or blue is None or brightness is None:
-        return None
-    return LvaLightCommand(
-        True,
-        LedColor((round(red * 255), round(green * 255), round(blue * 255)), brightness),
-    )
+def hardware_mute_type_event(mute_type: str) -> LvaMessage:
+    return {"event": "hardware_mute_type", "data": {"type": mute_type}}
 
 
-def _normalized_channel(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    channel = float(value)
-    return channel if 0.0 <= channel <= 1.0 else None
+def hardware_mute_status_event(muted: bool) -> LvaMessage:
+    status = "muted" if muted else "unmuted"
+    return {"event": "hardware_mute_status", "data": {"status": status}}
+
+
+def v2_url(url: str) -> str:
+    """
+    Point a configured peripheral API URL at version 2.
+
+    A URL without a path or with ``/v1``, as written for the previous version of
+    this adapter, is changed to ``/v2``. Any other path is kept.
+    """
+    parts = urlsplit(url)
+    if parts.path.rstrip("/") not in {"", "/v1"}:
+        return url
+    return urlunsplit(parts._replace(path=API_PATH))

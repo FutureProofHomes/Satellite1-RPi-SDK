@@ -2,11 +2,13 @@
 
 import asyncio
 import fcntl
+import logging
 from pathlib import Path
 from typing import TextIO
 
 from satellite1_hw.sat1_hat import XMOS, ActionButton
 
+from .adapters.esphome import EsphomeAdapter
 from .adapters.lva import LvaAdapter
 from .adapters.mqtt import MqttAdapter
 from .commands import DaemonCommands
@@ -26,6 +28,8 @@ from .workflows.timer import TimerLedWorkflow
 from .workflows.voice_pipeline_led import VoicePipelineLedWorkflow
 from .workflows.volume_buttons import VolumeButtonWorkflow
 from .workflows.volume_led import VolumeLedWorkflow
+
+log = logging.getLogger(__name__)
 
 DEFAULT_LOCK_PATH = Path("/run/satellite1/hardware.lock")
 
@@ -128,24 +132,22 @@ class DaemonRuntime:
         self.voice_pipeline_led: VoicePipelineLedWorkflow | None = None
         self.lva: LvaAdapter | None = None
         self.mqtt: MqttAdapter | None = None
+        self.esphome: EsphomeAdapter | None = None
         if config.lva.enabled and led_ring is not None:
-            self.timer_led = TimerLedWorkflow(
-                self.events,
-                led_ring,
-                max_ring_seconds=config.lva.timer_max_ring_seconds,
-            )
+            self.timer_led = TimerLedWorkflow(self.events, led_ring)
             self.voice_pipeline_led = VoicePipelineLedWorkflow(self.events, led_ring)
         if config.lva.enabled:
+            for name in ("timer_max_ring_seconds", "register_led_ring"):
+                if getattr(config.lva, name) is not None:
+                    log.warning("[lva].%s is no longer used and can be removed", name)
             self.lva = LvaAdapter(
                 self.events,
+                self.xmos,
                 self.line_out,
                 self.line_out,
                 self.speaker,
-                self.led_ring,
                 url=config.lva.url,
                 reconnect_delay=config.lva.reconnect_delay,
-                update_system_color=config.led_ring.system_color is None,
-                register_led_ring=config.lva.register_led_ring,
             )
         if config.mqtt.enabled:
             self.mqtt = MqttAdapter(
@@ -157,6 +159,19 @@ class DaemonRuntime:
                 self.led_ring,
                 self.events,
                 config.mqtt,
+                device_info=self.device_info,
+                update_system_color=config.led_ring.system_color is None,
+            )
+        if config.esphome.enabled:
+            self.esphome = EsphomeAdapter(
+                self.environment,
+                self.power,
+                self.xmos,
+                self.xmos,
+                self.line_out,
+                self.led_ring,
+                self.events,
+                config.esphome,
                 device_info=self.device_info,
                 update_system_color=config.led_ring.system_color is None,
             )
@@ -203,11 +218,15 @@ class DaemonRuntime:
                 await self.lva.start()
             if self.mqtt is not None:
                 await self.mqtt.start()
+            if self.esphome is not None:
+                await self.esphome.start()
         except Exception:
             await self.close()
             raise
 
     async def close(self) -> None:
+        if self.esphome is not None:
+            await self.esphome.close()
         if self.mqtt is not None:
             await self.mqtt.close()
         if self.lva is not None:
